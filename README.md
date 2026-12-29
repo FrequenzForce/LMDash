@@ -1,5 +1,5 @@
 # LM Studio dashboard
-
+![alt text](image.png)
 Local-only view of what LM Studio is doing now and has done before: models, input / cached /
 output tokens, speed and usage.
 

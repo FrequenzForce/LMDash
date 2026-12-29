@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LM Studio activity</title>
+<link rel="icon" href="icon.svg">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>LM Studio activity</h1>
+  <p id="server" role="status"></p>
+</header>
+<main>
+  <section aria-labelledby="h-now">
+    <h2 id="h-now">Now</h2>
+    <div id="now"></div>
+  </section>
+
+  <div class="filters">
+    <div id="ranges" class="segmented" role="group" aria-label="Time range"></div>
+    <label>Model <select id="model"><option value="">All models</option></select></label>
+    <span id="span" class="muted"></span>
+  </div>
+
+  <div id="scoped">
+    <section id="tiles" class="tiles" aria-label="Totals"></section>
+    <section class="charts" aria-label="Charts">
+      <figure class="card" id="c-input"></figure>
+      <figure class="card" id="c-output"></figure>
+      <figure class="card" id="c-requests"></figure>
+      <figure class="card" id="c-speed"></figure>
+      <figure class="card wide" id="c-loads"></figure>
+    </section>
+    <section aria-labelledby="h-models">
+      <h2 id="h-models">Models</h2>
+      <div class="card scroll"><table id="models"></table></div>
+    </section>
+    <section aria-labelledby="h-requests">
+      <div class="row">
+        <h2 id="h-requests">Requests</h2>
+        <label>Status <select id="status">
+          <option value="">Any</option><option value="ok">Completed</option><option value="cancelled">Cancelled</option>
+        </select></label>
+      </div>
+      <div class="card scroll"><table id="requests"></table></div>
+      <div class="row pager"><button id="prev">Newer</button><button id="next">Older</button><span id="page" class="muted"></span></div>
+    </section>
+  </div>
+</main>
+<div id="tip" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>

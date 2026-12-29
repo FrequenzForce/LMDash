@@ -1,0 +1,23 @@
+name: lmstudio-dashboard
+services:
+  dashboard:
+    build: .
+    image: lmstudio-dashboard
+    restart: unless-stopped
+    init: true
+    ports:
+      - "127.0.0.1:8420:8420"   # this Mac only
+    environment:
+      TZ: ${TZ:?set TZ in .env to this Mac's timezone}
+      LMSTUDIO_HOME: /lmstudio
+      LMSTUDIO_HOST: host.docker.internal
+      LMSTUDIO_PORT: ${LMSTUDIO_PORT:-1234}
+    volumes:
+      - ${HOME}/.lmstudio/server-logs:/lmstudio/server-logs:ro
+      - data:/data
+      - ./backups:/backups
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+volumes:
+  data:
