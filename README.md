@@ -60,4 +60,3 @@ It then catches up from LM Studio's logs, as far back as they still exist.
 
 Prompts are not copied into the database. Each row stores where its raw request and response sit in
 the log (`file`, `req_off`, `req_len`, `res_*`). LM Studio shortens long prompt text in those logs.
-# LMDash
