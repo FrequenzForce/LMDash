@@ -64,8 +64,11 @@ class Collector(threading.Thread):
                     loaded = {i['id'] for m in api['models'] for i in m['loaded_instances']}
                     mlx = [{'id': i['id'], 'key': m['key'], 'ctx': i['config'].get('context_length'),
                             'slots': i['config'].get('parallel')}
-                           for m in api['models'] if m['format'] == 'mlx' for i in m['loaded_instances']]
-                    ing.reconcile(loaded, time.time(), mlx)
+                           for m in api['models'] for i in m['loaded_instances']
+                           if m['format'] == 'mlx' or i.get('engine') == 'splash']
+                    engines = {i['id']: i.get('engine') for m in api['models'] for i in m['loaded_instances']}
+                    splash = {i for i, e in engines.items() if e == 'splash'} if all(engines.values()) else None
+                    ing.reconcile(loaded, time.time(), mlx, splash)
             except Exception as e:  # keep tailing; surface the problem in the UI
                 traceback.print_exc()
                 error = '%s: %s' % (type(e).__name__, e)
@@ -82,11 +85,11 @@ class Collector(threading.Thread):
             'output': t.get('gen', 0), 'tps': t.get('tps'), 'progress': t.get('progress', 0),
             'messages': t['req'] and t['req']['messages'], 'source': 'api' if t['req'] else 'app',
         } for t in ing.tasks.values()]
-        active += [{  # MLX: no slot, and no token count (None) once it is generating
-            'model': t['model'], 'slot': None, 'started': t['ts'], 'output': 0 if t['read'] is None else None,
+        active += [{  # MLX and Splash: no slot, and no token count (None) once generating
+            'model': t['model'] or 'unknown', 'slot': None, 'started': t['ts'], 'output': 0 if t['read'] is None else None,
             'tps': None, 'progress': t['progress'], 'generating_since': t['read'],
-            'messages': t['req']['messages'], 'source': 'api',
-        } for t in ing.mlx]
+            'messages': t['req'] and t['req']['messages'], 'source': 'api' if t['req'] else 'app',
+        } for t in ing.mlx + ing.splash]
         self.snapshot = {
             'active': sorted(active, key=lambda a: a['started']),
             'queued': sum(1 for p in ing.pending if ing.ts - p['ts'] < ingest.PENDING_TTL),
@@ -142,11 +145,12 @@ def busy_seconds(rows, lo, hi):
     return total
 
 
+# `uncounted` requests finished without LM Studio saying how much they wrote (MLX, streamed).
 # Speeds keep 0 ms rows: MLX timings are whole seconds, and dropping the zeros would skew the average.
 SUMS = """COUNT(*) requests, SUM(status='cancelled') cancelled,
   SUM(CASE WHEN cached IS NOT NULL THEN evaluated END) evaluated, SUM(cached) cached,
   SUM(CASE WHEN cached IS NULL THEN prompt END) unsplit,
-  SUM(output) output, SUM(reasoning) reasoning,
+  SUM(output) output, SUM(reasoning) reasoning, SUM(status='ok' AND output IS NULL) uncounted,
   SUM(CASE WHEN eval_ms IS NOT NULL THEN output END)*1000.0/SUM(eval_ms) tps,
   SUM(CASE WHEN prompt_ms IS NOT NULL THEN evaluated END)*1000.0/SUM(prompt_ms) prompt_tps,
   AVG(prompt_ms) prompt_ms, AVG(ended-started) duration, MAX(prompt) max_prompt"""
@@ -280,7 +284,7 @@ def main():
         sys.exit('No LM Studio server-logs folder in %s (set LMSTUDIO_HOME to override)' % home)
     os.makedirs(os.path.dirname(os.path.abspath(args.db)), exist_ok=True)
     db = ingest.connect(args.db)
-    db.executescript(ingest.SCHEMA)
+    ingest.setup(db)
     db.close()
     # Bind the port before collecting, so a second copy exits instead of double-writing.
     server = http.server.ThreadingHTTPServer((args.bind, args.port), Handler)

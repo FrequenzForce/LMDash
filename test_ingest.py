@@ -160,6 +160,79 @@ class IngestTest(unittest.TestCase):
             'SELECT messages, prompt, evaluated, cached, output, prompt_ms, eval_ms FROM requests ORDER BY id')], [
             (3, 11030, 10030, 1000, 80, 5000, 2000), (2, 1770, 1770, 0, 400, 2000, 10000), (4, 48, 48, 0, None, 0, None)])
 
+    def test_splash(self):
+        def say(at, text):
+            return T % at + '[DEBUG] 10:%02d:%02d ' % at + text + '\n'
+
+        def start(at, n, prompt, cached, model='s/splash'):
+            return (say(at, 'Started · request %d · input %s · cached %s · reuse ended: nothing matched' % (n, format(prompt, ','), format(cached, ','))) +
+                    T % at + '[INFO][%s] %s\n' % (model, progress(0)))
+
+        def end(at, n, prompt, cached, output, tps, word='Done'):
+            return say(at, '%s · request %d · input %s · cached %s · deduplicated 32 · output %s · TTFT 0.5s · %.1f tok/s · 3.0 tok/cycle'
+                       % (word, n, format(prompt, ','), format(cached, ','), format(output, ','), tps))
+
+        log = ''.join([
+            # Two overlap; the usage block comes after "Done" for one and before it for the other.
+            http((1, 0), 's/splash', False, 2), start((1, 0), 1, 1500, 500), http((1, 0), 's/splash', False, 3), start((1, 0), 2, 40, 0),
+            say((1, 1), 'TTFT of request 2: 300.5 ms: own prefill 200.25, claim wait 0, decode 1, other prefill 9, unit wait 0, rest 0.4'),
+            # Two lines logged as one entry: the second has no timestamp of its own.
+            say((1, 3), 'Thermal state: nominal → fair') + end((1, 3), 2, 40, 0, 10, 100).split('[DEBUG] ')[1], usage((1, 3), 's/splash', 40, 10, 4),
+            usage((1, 9), 's/splash', 1500, 2000, 900), end((1, 9), 1, 1500, 500, 2000, 250),
+            # Streamed: an output count all the same, and only one row.
+            http((2, 0), 's/splash', True, 4), start((2, 0), 3, 60, 32), end((2, 1), 3, 60, 32, 50, 200),
+            T % (2, 1) + '[INFO][s/splash] Finished streaming response\n',
+            # Cancelled: its usage block has no token counts.
+            http((3, 0), 's/splash', False, 5), start((3, 0), 4, 70, 0),
+            T % (3, 2) + '[INFO][s/splash] Generated prediction: {\n  "usage": {\n      "reasoning_tokens": 9\n  }\n}\n',
+            end((3, 2), 4, 70, 0, 20, 100, 'Cancelled'),
+            # An MLX model at the same time is still read as MLX.
+            http((4, 0), 'c/mlx', False, 6), http((4, 0), 's/splash', False, 7),
+            mlx((4, 0), cache(10, 9), progress(0)), start((4, 0), 5, 80, 0),
+            end((4, 1), 5, 80, 0, 30, 100), usage((4, 1), 's/splash', 80, 30, 0), usage((4, 2), 'c/mlx', 20, 6, 0),
+            # Reloaded on MLX.
+            http((5, 0), 's/splash', False, 8), mlx((5, 0), cache(0, 9)),
+            T % (5, 0) + '[INFO][s/splash] ' + progress(0) + '\n', usage((5, 2), 's/splash', 10, 3, 0)])
+        expected = [
+            (3, 'splash', 'ok', 0, 40, 40, 0, 10, 4, 200.25, 100), (2, 'splash', 'ok', 0, 1500, 1000, 500, 2000, 900, None, 8000),
+            (4, 'splash', 'ok', 1, 60, 28, 32, 50, None, None, 250), (5, 'splash', 'cancelled', 0, 70, 70, 0, 20, 9, None, 200),
+            (7, 'splash', 'ok', 0, 80, 80, 0, 30, 0, None, 300), (6, 'mlx', 'ok', 0, 20, 10, 10, 6, 0, None, None),
+            (8, 'mlx', 'ok', 0, 10, 10, 0, 3, 0, None, None)]
+        data = log.encode()
+        for i in range(0, len(data), 97):  # in small pieces, restarting each time
+            with open(self.log, 'ab') as f:
+                f.write(data[i:i + 97])
+            g = ingest.Ingester(self.dbfile, self.logs)
+            g.poll()
+            g.db.close()
+        g = self.ingester()
+        self.assertEqual([tuple(r) for r in g.db.execute(
+            'SELECT messages, engine, status, stream, prompt, evaluated, cached, output, reasoning, prompt_ms, eval_ms '
+            'FROM requests ORDER BY id')], expected)
+        self.assertEqual((g.splash, g.early, g.mlx, g.pending), ([], [], [], []))
+
+    def test_splash_unloaded_midway(self):
+        with open(self.log, 'w') as f:
+            f.write(http((1, 0), 's/splash', True, 2) + T % (1, 0) + '[DEBUG] 10:01:00 Started · request 1 · input 50 · cached 0\n')
+        g = self.ingester()
+        g.reconcile({'s/splash'}, 0, splash={'s/splash'})
+        g.poll()
+        g.reconcile({'s/splash'}, g.ts + 100, splash={'s/splash'})
+        self.assertEqual(len(g.splash), 1)
+        g.reconcile(set(), g.ts + 100, splash=set())
+        self.assertEqual((g.splash, self.rows(g)[0][:3]), ([], ('s/splash', 'api', 'cancelled')))
+
+    def test_old_database_gains_engine(self):
+        db = ingest.connect(self.dbfile)
+        db.executescript(ingest.SCHEMA)
+        db.execute('ALTER TABLE requests DROP COLUMN engine')
+        db.execute("INSERT INTO requests(instance, ended) VALUES(1, 1), (NULL, 2)")
+        db.commit()
+        for _ in range(2):
+            ingest.setup(db)
+        self.assertEqual([r[0] for r in db.execute('SELECT engine FROM requests ORDER BY id')], ['llama.cpp', 'mlx'])
+        db.close()
+
     def test_mlx_unloaded_midway(self):
         with open(self.log, 'w') as f:
             f.write(http((1, 0), 'c/mlx', True, 2) + mlx((1, 0), cache(0, 99), progress(0)))

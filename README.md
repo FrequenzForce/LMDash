@@ -52,7 +52,11 @@ It then catches up from LM Studio's logs, as far back as they still exist.
 - **Reasoning** is only logged for non-streamed requests, so totals are a minimum.
 - **MLX models** don't log tokens as they are generated, so "Now" shows prompt progress and then only
   how long it has been generating. Speeds (marked ≈) come from the log's one-second clock: rough for a
-  short request, sound as an average. Streamed requests have no output token count.
+  short request, sound as an average. Streamed requests have no output token count, so output totals
+  leave them out and the page says how many were not counted.
+- **Splash** is an engine LM Studio can pick by itself instead of MLX; the page shows which engine each
+  loaded model is on. It logs exact speeds, cache use and output counts, streamed or not, but only when
+  a request ends, so "Now" shows the same as for MLX.
 - MLX unloads aren't logged either. "Models in memory" ends them when LM Studio stops listing the model,
   which is noticed within 15 seconds with the page open and 5 minutes otherwise.
 - Requests are charted at the time they finished.

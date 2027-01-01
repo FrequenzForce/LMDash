@@ -53,6 +53,10 @@ const modelColor = m => {
 };
 const names = () => Object.fromEntries((live?.api.models || []).map(m => [m.key, m.display_name]));
 const label = m => names()[m] || m;
+const ENGINES = { 'mlx-llm': 'MLX', mlx: 'MLX', splash: 'Splash' };
+const engine = e => ENGINES[e] || e;
+const engines = m => [...new Set((m?.loaded_instances || []).map(i => engine(i.engine)).filter(Boolean))].join(', ');
+const uncounted = n => `${full(n)} request${n === 1 ? '' : 's'} not counted`;
 
 // ---------- tooltip ----------
 const tip = $('tip');
@@ -221,7 +225,7 @@ function renderCharts() {
   const input = [{ name: 'Cached', color: 'var(--s1)', at: field('cached') }, { name: 'Processed', color: 'var(--s2)', at: field('evaluated') }];
   if (data.totals.unsplit) input.push({ name: 'Cache use unknown', color: 'var(--other)', at: field('unsplit') });
   timeChart('c-input', 'Input tokens', 'Prompt tokens reused from cache or processed' + per, input);
-  timeChart('c-output', 'Output tokens', 'Generated tokens, including reasoning' + per, [{ name: 'Output', color: 'var(--s1)', at: field('output') }]);
+  timeChart('c-output', 'Output tokens', 'Generated tokens, including reasoning' + per + (data.totals.uncounted ? `. ${uncounted(data.totals.uncounted)}: LM Studio gave no output count` : ''), [{ name: 'Output', color: 'var(--s1)', at: field('output') }]);
 
   const counts = new Map(data.by_model.map(r => [r.t + '|' + r.model, r.n]));
   const present = data.known_models.filter(m => data.models.some(x => x.model === m));
@@ -240,7 +244,7 @@ function renderTiles() {
     ['Requests', num(t.requests), t.cancelled ? `${full(t.cancelled)} cancelled` : 'none cancelled'],
     ['Input tokens', num(known + (t.unsplit || 0)), `${num(t.evaluated || 0)} processed`],
     ['Served from cache', pct(t.cached, known), `${num(t.cached || 0)} tokens`],
-    ['Output tokens', num(t.output || 0), t.reasoning ? `at least ${num(t.reasoning)} reasoning` : 'reasoning not reported'],
+    ['Output tokens', num(t.output || 0), [t.reasoning ? `at least ${num(t.reasoning)} reasoning` : 'reasoning not reported', t.uncounted && uncounted(t.uncounted)].filter(Boolean).join(' · ')],
     ['Generation speed', tps(t.tps), `prompts at ${tps(t.prompt_tps)}`],
     ['Busy', pct(t.busy, data.to - data.from), `${dur(t.busy)} with a request running`],
   ];
@@ -262,11 +266,13 @@ function renderModels() {
       const loaded = m?.loaded_instances.length, known = u ? (u.cached || 0) + (u.evaluated || 0) : 0;
       const td = (text, n) => el('td', { textContent: text, className: n ? 'num' : '' });
       const cell = td(name); cell.title = key;
+      const out = td(u?.uncounted ? (u.output == null ? 'not reported' : 'at least ' + num(u.output)) : num(u?.output), 1);
+      if (u?.uncounted) out.title = `${uncounted(u.uncounted)}: LM Studio gave no output count`;
       return el('tr', {}, cell,
-        el('td', {}, el('span', { className: 'dot' + (loaded ? ' good' : '') }), !m ? 'Not listed' : loaded ? 'Loaded' : 'Available'),
+        el('td', {}, el('span', { className: 'dot' + (loaded ? ' good' : '') }), !m ? 'Not listed' : loaded ? ['Loaded', engines(m)].filter(Boolean).join(' · ') : 'Available'),
         td(m ? gb(m.size_bytes) : '–', 1), td(m ? [m.format.toUpperCase(), m.quantization?.name].filter(Boolean).join(' ') : '–'),
         td(full(m?.max_context_length), 1), td(u ? full(u.requests) : '–', 1), td(u ? num(known + (u.unsplit || 0)) : '–', 1),
-        td(u ? pct(u.cached, known) : '–', 1), td(num(u?.output), 1), td(tps(u?.tps), 1), td(when(u?.last_used)));
+        td(u ? pct(u.cached, known) : '–', 1), out, td(tps(u?.tps), 1), td(when(u?.last_used)));
     })));
 }
 
@@ -291,13 +297,14 @@ function renderRequests() {
     btn.setAttribute('aria-expanded', open);
     body.append(el('tr', { className: 'r', onclick: () => { open ? state.open.delete(r.id) : state.open.add(r.id); renderRequests(); } },
       el('td', {}, btn), td(label(r.model)), td(full(r.messages), 1), td(full(r.prompt), 1),
-      td(r.cached == null ? '–' : pct(r.cached, r.prompt), 1), td(full(r.output), 1), td((r.tps && r.instance == null ? '≈ ' : '') + tps(r.tps), 1), td(dur(r.duration), 1),
+      td(r.cached == null ? '–' : pct(r.cached, r.prompt), 1), td(full(r.output), 1), td((r.tps && r.engine === 'mlx' ? '≈ ' : '') + tps(r.tps), 1), td(dur(r.duration), 1),
       td(r.status === 'ok' ? 'Completed' : 'Cancelled')));
     if (!open) continue;
     const facts = [['Cached input', full(r.cached)], ['Processed input', full(r.evaluated)],
       ['Prompt processing', r.prompt_ms == null ? '–' : dur(r.prompt_ms / 1000)], ['Generation', r.eval_ms == null ? '–' : dur(r.eval_ms / 1000)],
       ['Reasoning tokens', r.reasoning == null ? 'not reported' : full(r.reasoning)], ['Finish reason', r.finish || 'not reported'],
       ['Waited for a slot', r.received == null ? '–' : dur(Math.max(0, r.started - r.received))],
+      ['Engine', engine(r.engine) || '–'],
       ['Source', r.source === 'api' ? r.endpoint + (r.stream ? ', streamed' : '') : 'LM Studio app or CLI'],
       ['Raw request in log', r.file ? `${r.file} at byte ${full(r.req_off)}` : '–']];
     body.append(el('tr', { className: 'detail' }, el('td', { colSpan: COLS.length }, el('dl', {}, ...facts.map(([k, v]) =>
@@ -323,7 +330,7 @@ function renderNow() {
     const mine = active.filter(a => a.model === inst.id || a.model === m.key);
     const speed = mine.reduce((a, t) => a + (t.tps || 0), 0), cfg = inst.config || {};
     cards.push(el('div', { className: 'card loaded' }, el('h3', { textContent: m.display_name }),
-      el('p', { className: 'facts', textContent: [gb(m.size_bytes), m.quantization?.name, cfg.context_length && full(cfg.context_length) + ' context',
+      el('p', { className: 'facts', textContent: [engine(inst.engine), gb(m.size_bytes), m.quantization?.name, cfg.context_length && full(cfg.context_length) + ' context',
         mine.length ? `${mine.length}${cfg.parallel ? ' of ' + cfg.parallel : ''} slots busy` : 'idle', speed ? tps(speed) + ' total' : ''].filter(Boolean).join(' · ') }),
       ...mine.map(a => {
         const reading = a.output === 0;
@@ -334,7 +341,7 @@ function renderNow() {
           const bar = el('i'); bar.style.width = 100 * a.progress + '%';
           what.append(el('div', { className: 'meter' }, bar));
         }
-        return el('div', { className: 'slot' }, el('span', { className: 'muted', textContent: a.slot == null ? 'MLX' : 'Slot ' + a.slot }), what,
+        return el('div', { className: 'slot' }, el('span', { className: 'muted', textContent: a.slot == null ? engine(inst.engine) || 'MLX' : 'Slot ' + a.slot }), what,
           el('span', { textContent: reading || a.tps == null ? '' : tps(a.tps) }), el('span', { className: 'muted', textContent: dur(Math.max(0, Math.round(now - a.started))) }));
       })));
   }
@@ -386,7 +393,7 @@ async function tick() {
       const was = live;
       live = await get('/api/live');
       renderNow();
-      const catalog = l => JSON.stringify(l?.api.models.map(m => [m.key, m.loaded_instances.length]));
+      const catalog = l => JSON.stringify(l?.api.models.map(m => [m.key, m.loaded_instances.map(i => i.engine)]));
       if (data && (was?.backfilling && !live.backfilling || catalog(was) !== catalog(live))) { $('model').replaceChildren(); refresh(true); }
     } catch (e) { fail(e); }
   }

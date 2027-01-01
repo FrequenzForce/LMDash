@@ -18,6 +18,12 @@ MLX models log differently, and never say how many tokens have been generated so
 Their timings come from the log's clock, so they are only good to about a second.
 Loading an MLX model is logged, mostly without its name, and unloading isn't logged at all,
 so LM Studio's API says what is loaded and the log only supplies the load times.
+
+Splash (LM Studio may pick it instead of MLX) numbers its requests, but doesn't name the model:
+  * "Started · request 7"         input and cached tokens; the model's 0.0% line comes right after
+  * "TTFT of request 7"           prompt finished; "own prefill" is the time spent reading it
+  * "Done" / "Cancelled · request 7"   output tokens and exact speed, streamed or not
+  * "Generated prediction"        as above, just before or just after "Done"
 """
 import datetime
 import glob
@@ -40,6 +46,7 @@ CREATE TABLE IF NOT EXISTS requests(
   status TEXT,            -- 'ok' or 'cancelled'
   prompt INTEGER, evaluated INTEGER, cached INTEGER, output INTEGER, reasoning INTEGER,
   prompt_ms REAL, eval_ms REAL, finish TEXT,
+  engine TEXT,            -- 'llama.cpp', 'mlx' or 'splash'
   file TEXT, req_off INTEGER, req_len INTEGER,        -- where the raw request lives
   res_file TEXT, res_off INTEGER, res_len INTEGER);   -- and the raw response
 CREATE INDEX IF NOT EXISTS req_ended ON requests(ended);
@@ -60,6 +67,10 @@ MLX_PROGRESS = re.compile(r'^Prompt processing progress: ([\d.]+)%')
 MLX_LOAD = re.compile(rb'\[disk_budget\]\[INFO\]: .*stage=provisional')
 MLX_READY = re.compile(rb'\[model_kit\]\[INFO\]: ')
 LOAD_CALL = re.compile(rb'\[Endpoint=loadModel\] Loading model: (\S+)')
+SPLASH = re.compile(r'^\d\d:\d\d:\d\d (\w+) · request (\d+) · input ([\d,]+) · cached ([\d,]+)(.*)')
+SPLASH_READ = re.compile(r'^\d\d:\d\d:\d\d TTFT of request (\d+): [\d.]+ ms: own prefill ([\d.]+)')
+SPLASH_OUTPUT = re.compile(r' · output ([\d,]+)')
+SPLASH_TPS = re.compile(r' · ([\d.,]+) tok/s')
 LOADING = re.compile(r"load_model: loading model '(.+)'")
 INIT = re.compile(r'load_model: initializing, n_slots = (\d+), n_ctx_slot = (\d+)')
 USAGE = re.compile(rb'^\s+"(prompt_tokens|completion_tokens|reasoning_tokens)": (\d+)')
@@ -75,6 +86,19 @@ def connect(path):
     db.row_factory = sqlite3.Row
     db.execute('PRAGMA journal_mode=WAL')
     return db
+
+
+def setup(db):
+    """Create the tables, and bring a database from before `engine` existed up to date."""
+    db.executescript(SCHEMA)
+    if 'engine' not in [r['name'] for r in db.execute('PRAGMA table_info(requests)')]:
+        db.execute('ALTER TABLE requests ADD COLUMN engine TEXT')
+        db.execute("UPDATE requests SET engine=CASE WHEN instance IS NULL THEN 'mlx' ELSE 'llama.cpp' END")
+        db.commit()
+
+
+def count(text):
+    return int(text.replace(',', ''))
 
 
 def log_files(log_dir):
@@ -97,7 +121,7 @@ class Ingester:
     def __init__(self, db_path, log_dir):
         self.log_dir = log_dir
         self.db = connect(db_path)
-        self.db.executescript(SCHEMA)
+        setup(self.db)
         self._ts_cache = (None, 0.0)
         self.file = None
         self.load_state()
@@ -111,6 +135,9 @@ class Ingester:
         self.tasks = s.get('tasks', {})        # "instance:task" -> open task
         self.mlx = s.get('mlx', [])            # open MLX requests, in the order they started
         self.restores = s.get('restores', [])  # MLX cache lines whose request hasn't started yet
+        self.splash = s.get('splash', [])      # open Splash requests, in the order they started
+        self.splash_models = s.get('splash_models', [])  # models last seen running on Splash
+        self.early = s.get('early', [])        # Splash usage blocks logged before their "Done" line
         self.pending = s.get('pending', [])    # HTTP requests not yet on a slot
         self.recent = s.get('recent', [])      # finished, may still get a usage block
         self.paths = s.get('paths', {})        # model file -> LM Studio model id
@@ -118,7 +145,8 @@ class Ingester:
         self.pred = s.get('pred')
 
     def save_state(self):
-        keys = ('ts', 'live', 'tasks', 'mlx', 'restores', 'pending', 'recent', 'paths', 'mode', 'pred')
+        keys = ('ts', 'live', 'tasks', 'mlx', 'restores', 'splash', 'splash_models', 'early',
+                'pending', 'recent', 'paths', 'mode', 'pred')
         blob = json.dumps({k: getattr(self, k) for k in keys})
         self.db.execute("INSERT OR REPLACE INTO kv VALUES('state', ?)", (blob,))
 
@@ -180,7 +208,7 @@ class Ingester:
                 self.received(text.split(' ')[4], off)
             elif MLX_CACHE.match(text):
                 self.mlx_cache(text)
-            elif m[2] == b'DEBUG':
+            elif m[2] == b'DEBUG' and not self.splash_line(text):
                 self.engine(text)
         elif self.mode == 'body':
             req = self.pending[-1]
@@ -194,7 +222,7 @@ class Ingester:
             self.pred_line(raw, off)
         elif raw[:1].isdigit():
             text = raw.decode('utf-8', 'replace').strip()
-            if UPTIME.match(text):
+            if not self.splash_line(text) and UPTIME.match(text):
                 self.engine(text)
         elif raw.startswith(b'[coordinator]'):  # second line of one log entry
             self.mlx_cache(raw.decode('utf-8', 'replace').strip())
@@ -228,6 +256,8 @@ class Ingester:
         elif text.startswith('Finished streaming'):
             # llama.cpp requests are recorded on slot release. For MLX this is the only
             # closing line, and it doesn't give the number of output tokens.
+            if model in self.splash_models:
+                return  # recorded from its "Done" line
             if not any(i['model'] == model for i in self.live):
                 t = self.mlx_take(model, stream=1)
                 if t:
@@ -262,6 +292,9 @@ class Ingester:
             if hit['req'] and hit['req']['stream']:
                 self.swap_request(hit)
         else:
+            if p['model'] in self.splash_models:
+                self.early = [e for e in self.early if self.ts - e['ts'] < 60] + [dict(p, ts=self.ts)]
+                return
             if any(i['model'] == p['model'] for i in self.live):
                 return  # llama.cpp owns this one; it is recorded from the slot
             t = self.mlx_take(p['model'], stream=0, prompt=prompt)
@@ -271,6 +304,9 @@ class Ingester:
                 req = self.take_pending(p['model'], stream=0)
                 rid = self.insert(model=p['model'], req=req, started=req['ts'] if req else self.ts,
                                   status='ok', prompt=prompt, output=out)
+        self.add_usage(rid, p)
+
+    def add_usage(self, rid, p):
         self.db.execute('UPDATE requests SET reasoning=?, finish=?, res_file=?, res_off=?, res_len=? WHERE id=?',
                         (p.get('reasoning_tokens'), p.get('finish'), p['file'], p['off'], p['len'], rid))
 
@@ -281,7 +317,7 @@ class Ingester:
         def fits(x):
             return x['req'] and not x['req']['stream'] and x['req']['model'] == hit['model'] \
                 and x['req']['ts'] <= hit['ts'] + 1 and hit['req']['ts'] <= x['ts'] + 1
-        other = [t for t in self.tasks.values() if fits(t)] + [r for r in self.recent if fits(r)]
+        other = [t for t in list(self.tasks.values()) + self.splash if fits(t)] + [r for r in self.recent if fits(r)]
         if not other:
             return
         o = min(other, key=lambda x: abs(x['req']['ts'] - hit['req']['ts']))
@@ -316,6 +352,8 @@ class Ingester:
     def mlx_progress(self, model, pct):
         if any(i['model'] == model for i in self.live):
             return  # llama.cpp logs these too, but its slot lines say more
+        if self.splash_progress(model, pct):
+            return
         if pct == 0:
             if not self.restores and any(not i['model'] for i in self.live):
                 return  # may be a llama.cpp model whose id we haven't learned yet
@@ -378,6 +416,82 @@ class Ingester:
                 eval_ms = 1000 * (self.ts - t['read'])
         return self.insert(model=t['model'], req=t['req'], started=t['ts'], status=status, prompt=prompt,
                            evaluated=ev, cached=cached, output=output, prompt_ms=prompt_ms, eval_ms=eval_ms)
+
+    # ---- Splash engine ----
+    def splash_line(self, text):
+        """True if this was one of Splash's request lines."""
+        m = SPLASH_READ.match(text)
+        if m:
+            t = next((t for t in reversed(self.splash) if t['id'] == int(m[1]) and t['read'] is None), None)
+            if t:
+                t.update(read=self.ts, progress=1, prompt_ms=float(m[2]))
+            return True
+        m = SPLASH.match(text)
+        if not m:
+            return False
+        rid, prompt, cached = int(m[2]), count(m[3]), count(m[4])
+        out = SPLASH_OUTPUT.search(m[5])
+        if m[1] == 'Started':
+            t = {'id': rid, 'model': None, 'req': None, 'ts': self.ts, 'progress': 0, 'read': None,
+                 'prompt': prompt, 'cached': cached, 'prompt_ms': None}
+            self.splash.append(t)
+            model = next((p['model'] for p in self.pending if p['model'] in self.splash_models), None)
+            if model:
+                self.splash_attach(t, model)
+        elif out:
+            speed = SPLASH_TPS.search(m[5])
+            self.splash_close(rid, prompt, cached, 'ok' if m[1] == 'Done' else 'cancelled',
+                              count(out[1]), float(speed[1].replace(',', '')) if speed else None)
+        return True
+
+    def splash_attach(self, t, model):
+        """Now we know whose request this is. Request numbers restart when the engine does."""
+        for old in [o for o in self.splash if o is not t and o['model'] == model and o['id'] == t['id']]:
+            self.splash_close(old['id'], old['prompt'], old['cached'], 'cancelled')
+        t.update(model=model, req=self.take_pending(model))
+        if model not in self.splash_models:
+            self.splash_models.append(model)
+
+    def splash_progress(self, model, pct):
+        """True if this progress line came from Splash, not MLX."""
+        known = model in self.splash_models
+        if pct == 0:
+            if self.restores and not known:
+                return False
+            t = next((t for t in self.splash if t['model'] is None), None)
+            if t:
+                self.splash_attach(t, model)
+            elif known and self.restores:  # only MLX logs cache restores: it was reloaded there
+                self.splash_models.remove(model)
+                return False
+            return bool(t) or known
+        t = next((t for t in self.splash if t['model'] == model and t['read'] is None), None)
+        if t:
+            t['progress'] = pct / 100
+        return known
+
+    def splash_close(self, rid, prompt, cached, status, output=None, tps=None):
+        t = next((t for t in self.splash if (t['id'], t['prompt'], t['cached']) == (rid, prompt, cached)), None)
+        if t:
+            self.splash.remove(t)
+        else:  # started before we were watching
+            t = {'model': None, 'req': None, 'ts': self.ts, 'prompt_ms': None}
+        model = t['model'] or (self.splash_models[0] if len(self.splash_models) == 1 else 'unknown')
+        row = self.insert(model=model, req=t['req'], engine='splash', started=t['ts'], status=status, prompt=prompt,
+                          evaluated=prompt - cached, cached=cached, output=output, prompt_ms=t['prompt_ms'],
+                          eval_ms=1000 * output / tps if output and tps else None)
+        # A cancelled request's usage block has no token counts.
+        want = (prompt, output) if status == 'ok' else (None, None)
+        hit = {'id': row, 'model': model, 'output': output, 'prompt': prompt, 'req': t['req'], 'ts': t['ts']}
+        p = next((e for e in self.early if e['model'] == model and
+                  (e.get('prompt_tokens'), e.get('completion_tokens')) in (want, (prompt, output))), None)
+        if p:
+            self.early.remove(p)
+            self.add_usage(row, p)
+            if t['req'] and t['req']['stream']:
+                self.swap_request(hit)
+        elif status == 'ok':
+            self.recent = (self.recent + [hit])[-16:]
 
     # ---- engine side ----
     def engine(self, text):
@@ -507,15 +621,15 @@ class Ingester:
             status, cached, ev = 'cancelled', None, None
             out = t.get('gen', 0)
             prompt = max(0, n - max(0, out - 1)) if n is not None else None
-        rid = self.insert(model=model, req=t['req'], instance=t['inst'], started=self.ts - dur, status=status,
+        rid = self.insert(model=model, req=t['req'], instance=t['inst'], engine='llama.cpp', started=self.ts - dur, status=status,
                           prompt=prompt, evaluated=ev, cached=cached, output=out,
                           prompt_ms=t.get('prompt_ms'), eval_ms=t.get('eval_ms'))
         if status == 'ok':
             self.recent = (self.recent + [{'id': rid, 'model': model, 'output': out, 'prompt': prompt,
                                            'req': t['req'], 'ts': t['ts']}])[-16:]
 
-    def insert(self, model, req, started, status, instance=None, **tok):
-        row = dict(tok, model=model, instance=instance, started=started, ended=self.ts, status=status,
+    def insert(self, model, req, started, status, instance=None, engine='mlx', **tok):
+        row = dict(tok, model=model, instance=instance, engine=engine, started=started, ended=self.ts, status=status,
                    source='api' if req else 'app')
         if req:
             row.update(received=req['ts'], endpoint=req['endpoint'], stream=req['stream'],
@@ -525,8 +639,14 @@ class Ingester:
                               [row[c] for c in cols])
         return cur.lastrowid
 
-    def reconcile(self, loaded_ids, now, mlx=()):
-        """LM Studio says what is loaded; close processes that died without a goodbye."""
+    def reconcile(self, loaded_ids, now, mlx=(), splash=None):
+        """LM Studio says what is loaded; close processes that died without a goodbye.
+        `mlx` has the Splash instances too, and `splash` their ids (None if it doesn't say)."""
+        if splash is not None:
+            self.splash_models = sorted(splash)
+            self.mlx = [t for t in self.mlx if t['model'] not in splash]
+        for t in [t for t in self.splash if t['model'] not in loaded_ids and now - t['ts'] > 60]:
+            self.splash_close(t['id'], t['prompt'], t['cached'], 'cancelled')
         stale = [i for i in self.live if i['model'] and i['ready'] and i['model'] not in loaded_ids
                  and now - i['ready'] > 60]
         for inst in stale:
