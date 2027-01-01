@@ -3,6 +3,7 @@
 Local-only view of what LM Studio is doing now and has done before: models, input / cached /
 output tokens, speed and usage.
 
+    cp .env.example .env             # then set TZ in it
     docker compose up -d --build     # then open http://localhost:8420
 
 The container restarts with Docker. It sees only LM Studio's `server-logs` folder, read-only, and
