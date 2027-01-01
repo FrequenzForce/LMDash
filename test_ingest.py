@@ -285,6 +285,12 @@ class IngestTest(unittest.TestCase):
         self.assertTrue('Received request' in req and req.endswith('}\n'))
         self.assertTrue('Generated prediction' in res and res.endswith('}\n'))
 
+    def test_sorts_need_no_temp_folder(self):
+        # The container is read-only, so a sort too big for the cache can't spill to a file.
+        db = ingest.connect(os.path.join(self.logs, 'x.sqlite'))
+        self.assertEqual(db.execute('PRAGMA temp_store').fetchone()[0], 2)  # 2 = MEMORY
+        db.close()
+
     def test_file_order(self):
         for n in (10, 9, 2):
             open(os.path.join(self.logs, '2026-12', '2026-12-26.%d.log' % n), 'w').close()

@@ -85,6 +85,7 @@ def connect(path):
     db = sqlite3.connect(path, timeout=30)
     db.row_factory = sqlite3.Row
     db.execute('PRAGMA journal_mode=WAL')
+    db.execute('PRAGMA temp_store=MEMORY')  # the container has no writable temp folder for big sorts
     return db
 
 
